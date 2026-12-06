@@ -1,6 +1,7 @@
 #pragma once
 
 #include <QCache>
+#include <functional>
 #include <QObject>
 #include <QProcess>
 #include <QStringList>
@@ -92,6 +93,7 @@ public:
     bool previewing() const { return m_preview.state() != QProcess::NotRunning; }
 
     Q_INVOKABLE void navigate(const QString &path, bool selectFirst = true);
+    Q_INVOKABLE void navigatePlace(const QString &path);
     Q_INVOKABLE void open(const QString &path);
     Q_INVOKABLE void goUp();
     Q_INVOKABLE void back();
@@ -199,6 +201,10 @@ signals:
     void activateRequested();
 
 private:
+    friend class PlacesDisksTests;
+    void probePlace(const QString &path, std::function<bool()> accessible);
+    quint64 m_placeRequest = 0;
+    bool m_placePending = false;
     enum class Arrival { First, Unselected, Picked, LeftBehind };
 
     static QString gvfsRoot();

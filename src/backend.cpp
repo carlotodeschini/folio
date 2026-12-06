@@ -1,4 +1,5 @@
 #include "backend.h"
+#include "networkpaths.h"
 #include "fileops.h"
 #include "previewer.h"
 
@@ -329,7 +330,46 @@ void Backend::navigate(const QString &path, bool selectFirst) {
     go(path, true, selectFirst ? Arrival::First : Arrival::Unselected);
 }
 
+// Opening an offline sidebar pin can wait for an automount. Keep the
+// accessibility check off the window's thread, and let another navigation
+// supersede it rather than taking the user back when the mount finishes.
+void Backend::navigatePlace(const QString &path) {
+    if (!NetworkPaths::contains(path)) {
+        navigate(path);
+        return;
+    }
+    probePlace(path, [path] { return QFileInfo(path).isDir(); });
+}
+
+void Backend::probePlace(const QString &path, std::function<bool()> accessible) {
+    const auto generation = ++m_placeRequest;
+    m_placePending = true;
+    setBusy(tr("Opening %1…").arg(path));
+    auto *watcher = new QFutureWatcher<bool>(this);
+    connect(watcher, &QFutureWatcherBase::finished, this, [this, watcher, path, generation] {
+        const bool accessible = watcher->result();
+        watcher->deleteLater();
+        if (generation != m_placeRequest)
+            return;
+        m_placePending = false;
+        setBusy({});
+        if (accessible)
+            navigate(path);
+        else
+            setMessage(tr("%1 isn't a folder.").arg(path));
+    });
+    // As with drive discovery, an unresponsive filesystem must not keep
+    // Qt's global pool from shutting down when the last window closes.
+    static QThreadPool *const pool = new QThreadPool;
+    watcher->setFuture(QtConcurrent::run(pool, std::move(accessible)));
+}
+
 bool Backend::go(const QString &path, bool record, Arrival arrival, const QString &selection) {
+    if (m_placePending) {
+        ++m_placeRequest;
+        m_placePending = false;
+        setBusy({});
+    }
     const QString clean = FolderModel::isView(path) ? path : QDir::cleanPath(path);
     // The trash folder only exists once something has been trashed; the
     // spec lets anyone create it, so Trash always opens.

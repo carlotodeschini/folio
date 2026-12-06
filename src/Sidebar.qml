@@ -28,7 +28,7 @@ Rectangle {
         cancelPending(target)
         if (pane)
             pane.startAt(path)
-        target.navigate(path)
+        target.navigatePlace(path)
     }
     function finish() {
         if (pane)
