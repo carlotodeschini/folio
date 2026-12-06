@@ -341,17 +341,31 @@ void Backend::navigatePlace(const QString &path) {
     probePlace(path, [path] { return QFileInfo(path).isDir(); });
 }
 
-void Backend::probePlace(const QString &path, std::function<bool()> accessible) {
-    const auto generation = ++m_placeRequest;
+void Backend::cancelPlaceNavigation() {
+    ++*m_placeRequest;
+    // QtConcurrent discards a cancelled future before running its queued
+    // functor. The shared request number also guards a worker already starting.
+    m_placeProbe.cancel();
+    m_placeProbe = {};
+    if (m_placePending) {
+        m_placePending = false;
+        setBusy({});
+    }
+}
+
+void Backend::probePlace(const QString &path, std::function<bool()> accessible, QThreadPool *pool) {
+    cancelPlaceNavigation();
+    const auto generation = m_placeRequest->load();
     m_placePending = true;
     setBusy(tr("Opening %1…").arg(path));
     auto *watcher = new QFutureWatcher<bool>(this);
     connect(watcher, &QFutureWatcherBase::finished, this, [this, watcher, path, generation] {
-        const bool accessible = watcher->result();
         watcher->deleteLater();
-        if (generation != m_placeRequest)
+        if (generation != m_placeRequest->load() || watcher->isCanceled())
             return;
+        const bool accessible = watcher->result();
         m_placePending = false;
+        m_placeProbe = {};
         setBusy({});
         if (accessible)
             navigate(path);
@@ -360,16 +374,18 @@ void Backend::probePlace(const QString &path, std::function<bool()> accessible) 
     });
     // As with drive discovery, an unresponsive filesystem must not keep
     // Qt's global pool from shutting down when the last window closes.
-    static QThreadPool *const pool = new QThreadPool;
-    watcher->setFuture(QtConcurrent::run(pool, std::move(accessible)));
+    static QThreadPool *const probes = new QThreadPool;
+    m_placeProbe = QtConcurrent::run(pool ? pool : probes,
+                                   [latest = m_placeRequest, generation, accessible = std::move(accessible)] {
+        if (latest->load() != generation)
+            return false;
+        return accessible();
+    });
+    watcher->setFuture(m_placeProbe);
 }
 
 bool Backend::go(const QString &path, bool record, Arrival arrival, const QString &selection) {
-    if (m_placePending) {
-        ++m_placeRequest;
-        m_placePending = false;
-        setBusy({});
-    }
+    cancelPlaceNavigation();
     const QString clean = FolderModel::isView(path) ? path : QDir::cleanPath(path);
     // The trash folder only exists once something has been trashed; the
     // spec lets anyone create it, so Trash always opens.
@@ -936,6 +952,8 @@ bool Backend::askPlugins() {
 }
 
 Backend::~Backend() {
+    ++*m_placeRequest;
+    m_placeProbe.cancel();
     liveBackends().removeOne(this);
     // Cancel any queued details reads, archive listings, or plugin details
     // commands before they start work for a window that is going away.
