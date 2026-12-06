@@ -12,11 +12,14 @@
 #include <QJsonDocument>
 #include <QJsonObject>
 #include <QSignalSpy>
+#include <QSemaphore>
+#include <QElapsedTimer>
 
 #include <sys/stat.h>
 #include <thread>
 
 #include "mounter.h"
+#include "networkpaths.h"
 
 // GIO's headers use `signals` as a struct member, which Qt defines as a
 // keyword.
@@ -101,6 +104,93 @@ class PlacesDisksTests : public FolioTestBase {
     Q_OBJECT
 
 private slots:
+    void networkMountPathsAreReadWithoutTouchingTheFilesystem()
+    {
+        const auto roots = NetworkPaths::roots(
+            "systemd-1 /shares/office autofs rw 0 0\n"
+            "//server/docs /shares/my\\040docs cifs rw 0 0\n"
+            "server:/data /shares/nfs nfs4 rw 0 0\n"
+            "remote /shares/ssh fuse.sshfs rw 0 0\n"
+            "/dev/sda /local ext4 rw 0 0\n");
+        for (const auto &path : {"/shares/office", "/shares/office/subfolder", "/shares/my docs",
+                                 "/shares/nfs", "/shares/ssh"})
+            QVERIFY2(NetworkPaths::contains(path, roots), path);
+        QVERIFY(!NetworkPaths::contains("/shares/office-old", roots));
+        QVERIFY(!NetworkPaths::contains("/local", roots));
+        QVERIFY(!NetworkPaths::contains("/shares", roots));
+    }
+
+    void networkPinsStayVisibleWhenTheirDirectoriesAreUnavailable()
+    {
+        QTemporaryDir home;
+        const QString root = home.filePath("Work/offline");
+        const QString local = home.filePath("Work/local");
+        QVERIFY(QDir().mkpath(local));
+        // Neither the mount nor its child exists in the test. Checking
+        // isDir() would discard both, as an offline automount would be.
+        QList<FolioBookmark> bookmarks;
+        const auto add = [&](const QString &path, const QString &label) {
+            bookmarks << FolioBookmark{QUrl::fromLocalFile(path).toString(), path, label};
+        };
+        add(root, "Office");
+        add(root + "/child", "Shared docs");
+        add(root, "Duplicate");
+        add(root + "-missing", "Missing local folder");
+        add(local, "Local");
+        const auto pins = Places::pinnedBookmarks(bookmarks, home.path(), {}, {root});
+        QCOMPARE(pins.size(), 3);
+        QCOMPARE(pins[0].toMap().value("name").toString(), QString("Office"));
+        QCOMPARE(pins[1].toMap().value("path").toString(), root + "/child");
+        QCOMPARE(pins[2].toMap().value("path").toString(), local);
+    }
+
+    void sidebarMountWaitKeepsProcessingEventsAndCanBeSuperseded()
+    {
+        QTemporaryDir home;
+        const QString target = home.filePath("target");
+        QVERIFY(QDir().mkpath(target));
+        Backend backend(home.path());
+        backend.navigate(home.path());
+        auto release = std::make_shared<QSemaphore>();
+        auto finished = std::make_shared<std::atomic<bool>>(false);
+        const auto unblock = qScopeGuard([&] { release->release(); });
+        QElapsedTimer timer;
+        timer.start();
+        backend.probePlace(target, [release, finished] {
+            const bool ready = release->tryAcquire(1, 3000);
+            finished->store(true);
+            return ready;
+        });
+        QVERIFY2(timer.elapsed() < 1000, "The mount probe blocked the UI thread");
+        QVERIFY(!backend.busy().isEmpty());
+        bool ticked = false;
+        QTimer::singleShot(0, &backend, [&] { ticked = true; });
+        QTRY_VERIFY(ticked);
+        backend.navigate(home.path());
+        QVERIFY(backend.busy().isEmpty());
+        release->release();
+        QTRY_VERIFY(finished->load());
+        QTest::qWait(50);
+        QCOMPARE(backend.path(), home.path());
+    }
+
+    void sidebarMountProbeReportsFailureAndOpensSuccessfulTargets()
+    {
+        QTemporaryDir home;
+        const QString target = home.filePath("target");
+        QVERIFY(QDir().mkpath(target));
+        Backend backend(home.path());
+        backend.navigate(home.path());
+        backend.probePlace(target, [] { return false; });
+        QTRY_VERIFY(backend.busy().isEmpty());
+        QVERIFY(!backend.message().isEmpty());
+        QCOMPARE(backend.path(), home.path());
+        backend.probePlace(target, [] { return true; });
+        QTRY_COMPARE(backend.path(), target);
+        QVERIFY(backend.message().isEmpty());
+        QVERIFY(backend.busy().isEmpty());
+    }
+
     void drivesChangeOnlyWhileNoFilesDo()
     {
         // A drive's change waits for every pane's file work, which may be
@@ -2479,6 +2569,7 @@ private slots:
                         property string path: ""
                         property var folder: ({ sortMode: "name" })
                         function navigate(p) {}
+                        function navigatePlace(p) { navigate(p) }
                         function showMessage(m) {}
                     }
                     property QtObject places: QtObject {
@@ -2619,6 +2710,7 @@ private slots:
                         property string path: ""
                         property var folder: ({ sortMode: "name" })
                         function navigate(p) {}
+                        function navigatePlace(p) { navigate(p) }
                         function showMessage(m) {}
                     }
                     property QtObject rightPane: QtObject {
@@ -2821,6 +2913,7 @@ private slots:
                     id: mockBackend
                     property string path: "/tmp/home/Documents"
                     function navigate(p) { path = p }
+                    function navigatePlace(p) { navigate(p) }
                     function open(p) { path = p }
                     function showMessage(m) {}
                     function clearRecents() { win.cleared++ }
@@ -3571,6 +3664,7 @@ private slots:
                         property var sortOrders: []
                         property QtObject paneBackend: QtObject {
                             property string path: p.currentPath
+                            function navigatePlace(to) { navigate(to) }
                             function navigate(to) {
                                 p.currentPath = to
                                 p.navigated = p.navigated.concat([to])
