@@ -239,16 +239,20 @@ private slots:
         backend.navigate(home.path());
         auto release = std::make_shared<QSemaphore>();
         auto finished = std::make_shared<std::atomic<bool>>(false);
+        auto started = std::make_shared<std::atomic<bool>>(false);
         const auto unblock = qScopeGuard([&] { release->release(); });
         QElapsedTimer timer;
         timer.start();
-        backend.probePlace(target, [release, finished] {
+        backend.probePlace(target, [release, finished, started] {
+            started->store(true);
             const bool ready = release->tryAcquire(1, 3000);
             finished->store(true);
             return ready;
         });
         QVERIFY2(timer.elapsed() < 1000, "The mount probe blocked the UI thread");
         QVERIFY(!backend.busy().isEmpty());
+        // This test covers a running probe; a queued one is now skipped.
+        QTRY_VERIFY(started->load());
         bool ticked = false;
         QTimer::singleShot(0, &backend, [&] { ticked = true; });
         QTRY_VERIFY(ticked);
