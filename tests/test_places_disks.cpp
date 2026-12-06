@@ -14,6 +14,8 @@
 #include <QSignalSpy>
 #include <QSemaphore>
 #include <QElapsedTimer>
+#include <QThreadPool>
+#include <QtConcurrent>
 
 #include <sys/stat.h>
 #include <thread>
@@ -104,6 +106,90 @@ class PlacesDisksTests : public FolioTestBase {
     Q_OBJECT
 
 private slots:
+    void cancelledSidebarProbeCannotNavigateBeforeDriveMountCompletes()
+    {
+        QTemporaryDir home;
+        const QString target = home.filePath("old-pin");
+        QVERIFY(QDir().mkpath(target));
+        Backend backend(home.path());
+        backend.navigate(home.path());
+        auto release = std::make_shared<QSemaphore>();
+        auto started = std::make_shared<std::atomic<bool>>(false);
+        auto finished = std::make_shared<std::atomic<bool>>(false);
+        const auto unblock = qScopeGuard([&] { release->release(); });
+        backend.probePlace(target, [release, started, finished] {
+            started->store(true);
+            const bool ready = release->tryAcquire(1, 3000);
+            finished->store(true);
+            return ready;
+        });
+        QTRY_VERIFY(started->load());
+        QSignalSpy paths(&backend, &Backend::pathChanged);
+        // Like Sidebar.openDrive(), cancel before the new mount has a path.
+        backend.cancelPlaceNavigation();
+        QVERIFY(backend.busy().isEmpty());
+        release->release();
+        QTRY_VERIFY(finished->load());
+        QTest::qWait(50);
+        QCOMPARE(paths.count(), 0);
+        QCOMPARE(backend.path(), home.path());
+    }
+
+    void replacedQueuedSidebarProbesNeverTouchTheFilesystem()
+    {
+        QTemporaryDir home;
+        const QString target = home.filePath("reachable");
+        QVERIFY(QDir().mkpath(target));
+        QThreadPool pool;
+        pool.setMaxThreadCount(1);
+        auto release = std::make_shared<QSemaphore>();
+        auto started = std::make_shared<std::atomic<bool>>(false);
+        const auto unblock = qScopeGuard([&] { release->release(); });
+        const auto blocker = QtConcurrent::run(&pool, [release, started] {
+            started->store(true);
+            release->tryAcquire(1, 3000);
+        });
+        QTRY_VERIFY(started->load());
+        Backend backend(home.path());
+        backend.navigate(home.path());
+        auto abandonedCalls = std::make_shared<std::atomic<int>>(0);
+        QList<QFuture<bool>> abandoned;
+        for (int i = 0; i < 8; ++i) {
+            backend.probePlace(target, [abandonedCalls] { ++*abandonedCalls; return false; }, &pool);
+            abandoned << backend.m_placeProbe;
+        }
+        backend.probePlace(target, [] { return true; }, &pool);
+        for (const auto &future : abandoned)
+            QVERIFY(future.isCanceled());
+        release->release();
+        QTRY_COMPARE(backend.path(), target);
+        QCOMPARE(abandonedCalls->load(), 0);
+    }
+
+    void destroyingBackendCancelsItsQueuedSidebarProbe()
+    {
+        QTemporaryDir home;
+        QThreadPool pool;
+        pool.setMaxThreadCount(1);
+        auto release = std::make_shared<QSemaphore>();
+        auto started = std::make_shared<std::atomic<bool>>(false);
+        const auto unblock = qScopeGuard([&] { release->release(); });
+        const auto blocker = QtConcurrent::run(&pool, [release, started] {
+            started->store(true);
+            release->tryAcquire(1, 3000);
+        });
+        QTRY_VERIFY(started->load());
+        auto touched = std::make_shared<std::atomic<bool>>(false);
+        auto backend = std::make_unique<Backend>(home.path());
+        backend->probePlace(home.path(), [touched] { touched->store(true); return true; }, &pool);
+        const auto future = backend->m_placeProbe;
+        backend.reset();
+        QVERIFY(future.isCanceled());
+        release->release();
+        QVERIFY(pool.waitForDone(3000));
+        QVERIFY(!touched->load());
+    }
+
     void networkMountPathsAreReadWithoutTouchingTheFilesystem()
     {
         const auto roots = NetworkPaths::roots(
@@ -2570,6 +2656,7 @@ private slots:
                         property var folder: ({ sortMode: "name" })
                         function navigate(p) {}
                         function navigatePlace(p) { navigate(p) }
+                        function cancelPlaceNavigation() {}
                         function showMessage(m) {}
                     }
                     property QtObject places: QtObject {
@@ -2711,6 +2798,7 @@ private slots:
                         property var folder: ({ sortMode: "name" })
                         function navigate(p) {}
                         function navigatePlace(p) { navigate(p) }
+                        function cancelPlaceNavigation() {}
                         function showMessage(m) {}
                     }
                     property QtObject rightPane: QtObject {
@@ -2914,6 +3002,7 @@ private slots:
                     property string path: "/tmp/home/Documents"
                     function navigate(p) { path = p }
                     function navigatePlace(p) { navigate(p) }
+                        function cancelPlaceNavigation() {}
                     function open(p) { path = p }
                     function showMessage(m) {}
                     function clearRecents() { win.cleared++ }
@@ -3657,6 +3746,7 @@ private slots:
                         id: p
                         property var started: []
                         property var navigated: []
+                        property bool pinProbePending: false
                         property string currentPath: "/etc"
                         property var paneFileOps: win.fileOps
                         property string viewMode: "list"
@@ -3665,6 +3755,8 @@ private slots:
                         property QtObject paneBackend: QtObject {
                             property string path: p.currentPath
                             function navigatePlace(to) { navigate(to) }
+                            function cancelPlaceNavigation() { p.pinProbePending = false }
+                            function finishPinProbe() { if (p.pinProbePending) navigate("/obsolete-pin") }
                             function navigate(to) {
                                 p.currentPath = to
                                 p.navigated = p.navigated.concat([to])
@@ -3730,9 +3822,17 @@ private slots:
             return out.toStringList();
         };
 
+        // A new drive request cancels an older pin probe before it can emit
+        // pathChanged and remove the pending drive's on-mounted navigation.
+        leftPane->setProperty("pinProbePending", true);
+
         // 1. Delayed mounted() navigates the requesting pane after sidebar.pane switches in split view,
         //    even if the other pane navigates from the sidebar while the mount is in flight.
         QVERIFY(QMetaObject::invokeMethod(sidebar, "openDrive", Q_ARG(QVariant, unmountedDrive)));
+        QVERIFY(!leftPane->property("pinProbePending").toBool());
+        auto *pinBackend = leftPane->property("paneBackend").value<QObject *>();
+        QVERIFY(QMetaObject::invokeMethod(pinBackend, "finishPinProbe"));
+        QVERIFY(leftPane->property("navigated").toStringList().isEmpty());
         QCOMPARE(root->property("mountCalls").toStringList(), QStringList({vol1}));
         QCOMPARE(root->property("mountIdentities").toStringList(), QStringList({"disk-1"}));
         QCOMPARE(pendingVolumes(), QStringList({vol1}));
